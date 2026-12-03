@@ -51,7 +51,7 @@ jobs:
           git fetch origin watch-state
           git worktree add /tmp/watch-state origin/watch-state
           git -C /tmp/watch-state checkout -B watch-state
-          cp /github/workspace/app/persist_state.sh /tmp/watch-state/persist_state.sh
+          cp "$GITHUB_WORKSPACE/app/persist_state.sh" /tmp/watch-state/persist_state.sh
           chmod +x /tmp/watch-state/persist_state.sh
 
       - name: Poll calendar
@@ -67,4 +67,4 @@ jobs:
           RUN_SECONDS: "20700"
           TEST_WEBHOOK: ${{ inputs.test_webhook }}
           ONCE: ${{ inputs.once }}
-        run: python3 /github/workspace/app/poller.py
+        run: python3 "$GITHUB_WORKSPACE/app/poller.py"

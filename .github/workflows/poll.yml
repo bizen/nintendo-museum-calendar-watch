@@ -39,6 +39,9 @@ jobs:
           fetch-depth: 0
 
       - name: Prepare watch-state worktree
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           git config --global user.name "museum-calendar-poller"
@@ -67,6 +70,8 @@ jobs:
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           STATE_DIR: /tmp/watch-state
           STATE_GIT_DIR: /tmp/watch-state
           PERSIST_SCRIPT: /tmp/watch-state/persist_state.sh

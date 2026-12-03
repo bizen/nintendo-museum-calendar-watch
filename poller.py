@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Always-on Nintendo Museum calendar poller (GitHub Actions).
+
+Polls the public /api/calendar endpoint (no login) for Dec 2026 + Jan 2027 and
+notifies a webhook when a date in the watch window newly becomes first-come
+open. Never purchases, never logs secrets, never stores credentials.
+
+Open = apply_type 3, sale_status 1, open_status 1, not is_temporary_closure.
+First observation of already-open dates is seeded (no notify) so a fresh
+deploy does not fire on dates that were already on sale. If a date later
+closes and re-opens, it is re-armed and notified once again.
+"""
+from __future__ import annotations
+
+import json
+import os
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone, timedelta
+
+HOST = "museum-tickets.nintendo.com"
+UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+HDR = {
+    "X-Requested-With": "XMLHttpRequest",
+    "User-Agent": UA,
+    "Accept": "application/json",
+    "Referer": "https://museum-tickets.nintendo.com/calendar",
+}
+WIN_START = os.environ.get("WIN_START", "2026-12-20")
+WIN_END = os.environ.get("WIN_END", "2027-01-10")
+MONTHS = ((2026, 12), (2027, 1))
+INTERVAL = float(os.environ.get("INTERVAL", "6"))
+RUN_SECONDS = float(os.environ.get("RUN_SECONDS", str(5 * 3600 + 45 * 60)))
+STATE_DIR = os.environ.get("STATE_DIR", ".")
+STATE_PATH = os.path.join(STATE_DIR, "state.json")
+HEARTBEAT_PATH = os.path.join(STATE_DIR, "heartbeat.json")
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
+MEL = timezone(timedelta(hours=11))
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def ts():
+    return now_utc().isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def ts_mel():
+    return now_utc().astimezone(MEL).isoformat(timespec="seconds")
+
+
+def log(msg):
+    print(f"{ts_mel()} AEDT {msg}", flush=True)
+
+
+class HTTPErr(Exception):
+    def __init__(self, code, retry_after=None):
+        super().__init__(f"HTTP {code}")
+        self.code = code
+        self.retry_after = retry_after
+
+
+def _get(y, m, timeout=15):
+    url = f"https://{HOST}/api/calendar?target_year={y}&target_month={m}"
+    req = urllib.request.Request(url, headers=HDR)
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read()
+            status = r.status
+    except urllib.error.HTTPError as e:
+        lat = int((time.time() - t0) * 1000)
+        ra = e.headers.get("Retry-After") if e.headers else None
+        try:
+            e.read()
+        except Exception:
+            pass
+        raise HTTPErr(e.code, retry_after=ra) from None
+    lat = int((time.time() - t0) * 1000)
+    if status != 200:
+        raise HTTPErr(status)
+    cal = json.loads(body)["data"]["calendar"]
+    return cal, status, lat
+
+
+def open_dates():
+    res, err = {}, {}
+
+    def work(y, m):
+        try:
+            res[(y, m)] = _get(y, m)
+        except Exception as e:
+            err[(y, m)] = e
+
+    th = [threading.Thread(target=work, args=ym) for ym in MONTHS]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join(20)
+    if err or len(res) < len(MONTHS):
+        raise next(iter(err.values())) if err else TimeoutError("calendar fetch timed out")
+    out = []
+    lats = {}
+    for (y, m), (cal, status, lat) in res.items():
+        lats[f"{y}-{m:02d}"] = lat
+        for d, v in cal.items():
+            if (WIN_START <= d <= WIN_END
+                    and v.get("apply_type") == 3
+                    and v.get("sale_status") == 1
+                    and v.get("open_status") == 1
+                    and not v.get("is_temporary_closure")):
+                out.append(d)
+    return sorted(out), lats, 200
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            s = json.load(f)
+        if isinstance(s, dict) and "notified" in s:
+            return s
+    except Exception:
+        pass
+    return {"initialized": False, "open_dates": [], "notified": {}}
+
+
+def save_state(state, heartbeat):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, STATE_PATH)
+    tmp = HEARTBEAT_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(heartbeat, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, HEARTBEAT_PATH)
+    script = os.environ.get("PERSIST_SCRIPT", "").strip()
+    if script:
+        r = subprocess.run(["bash", script], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or "").strip().replace("\n", " ")[:400]
+            log(f"persist_state failed rc={r.returncode} err={err}")
+        elif r.stdout.strip():
+            log(r.stdout.strip())
+
+
+def post_webhook(payload):
+    if not WEBHOOK_URL or not WEBHOOK_SECRET:
+        raise RuntimeError("WEBHOOK_URL or WEBHOOK_SECRET missing; not sending")
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    req = urllib.request.Request(
+        WEBHOOK_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + WEBHOOK_SECRET,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+        try:
+            e.read()
+        except Exception:
+            pass
+        return code
+
+
+def send_webhook(payload, tag):
+    for attempt in (1, 2, 3):
+        try:
+            st = post_webhook(payload)
+            log(f"webhook[{tag}] http={st} sent_at={ts()} sent_at_aedt={ts_mel()}")
+            return st
+        except Exception as e:
+            log(f"webhook[{tag}] error #{attempt} type={type(e).__name__}: {e}")
+            time.sleep(1.5)
+    return None
+
+
+def slot_payload(dates, detected_at):
+    return {
+        "event": "nintendo_museum_slot_open",
+        "test": False,
+        "held_by_external": True,
+        "source": "github_actions_external_poller",
+        "dates": dates,
+        "detected_at": detected_at,
+        "sent_at": ts(),
+        "cart": {
+            "status": "EXTERNAL_OPEN",
+            "detail": ("open date(s) seen by always-on GitHub Actions poller; "
+                       "box may be suspended; run hold_now.sh immediately; "
+                       "do not pay, do not open QR"),
+            "path": "external",
+            "held_by_external": True,
+        },
+    }
+
+
+def test_payload():
+    return {
+        "event": "nintendo_museum_health",
+        "status": "EXTERNAL_POLLER_TEST",
+        "test": True,
+        "held_by_external": True,
+        "source": "github_actions_external_poller",
+        "dates": [],
+        "detail": "TEST only — ignore. Do not hold, do not pay, do not open QR.",
+        "detected_at": ts(),
+        "sent_at": ts(),
+        "cart": {
+            "status": "TEST",
+            "detail": "external poller connectivity test; do not hold, do not pay, do not open QR",
+            "path": "external",
+            "held_by_external": True,
+        },
+    }
+
+
+def heartbeat_doc(open_, lats, status, extra=None):
+    doc = {
+        "last_poll_ok_at": ts() if status == 200 else None,
+        "last_poll_ok_at_aedt": ts_mel() if status == 200 else None,
+        "last_http_status": status,
+        "interval_s": INTERVAL,
+        "last_latency_ms": lats,
+        "open_dates": open_,
+        "window": [WIN_START, WIN_END],
+        "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+        "source": "github_actions_external_poller",
+        "updated_at": ts(),
+        "updated_at_aedt": ts_mel(),
+    }
+    if extra:
+        doc.update(extra)
+    return doc
+
+
+def maybe_test_webhook():
+    flag = os.environ.get("TEST_WEBHOOK", "").strip().lower()
+    if flag not in ("1", "true", "yes"):
+        return
+    log("sending TEST webhook (health/EXTERNAL_POLLER_TEST, dates=[], test=true)")
+    st = send_webhook(test_payload(), "EXTERNAL_POLLER_TEST")
+    if st != 200:
+        log(f"TEST webhook did not return 200 (got {st}); continuing to poll")
+        # Do not exit hard: still want the poller/API check to run.
+
+
+def main():
+    once = os.environ.get("ONCE", "").strip().lower() in ("1", "true", "yes")
+    deadline = time.time() + (30 if once else RUN_SECONDS)
+    state = load_state()
+    notified = dict(state.get("notified") or {})
+    last_persist = 0.0
+    maybe_test_webhook()
+
+    log(f"start once={once} interval={INTERVAL}s window={WIN_START}..{WIN_END} "
+        f"initialized={bool(state.get('initialized'))} "
+        f"known_notified={sorted(notified)} "
+        f"run_seconds={0 if once else RUN_SECONDS}")
+
+    fails = 0
+    wait = INTERVAL
+    last_lats, last_status, last_open = {}, None, []
+
+    while time.time() < deadline:
+        t0 = time.time()
+        try:
+            cur_list, lats, status = open_dates()
+            cur = set(cur_list)
+            fails = 0
+            wait = INTERVAL
+            last_lats, last_status, last_open = lats, status, cur_list
+            detected_at = ts()
+            log(f"poll ok status={status} latency_ms={lats} open={cur_list}")
+
+            if not state.get("initialized"):
+                for d in cur:
+                    notified.setdefault(d, "seeded:" + detected_at)
+                state["initialized"] = True
+                state["open_dates"] = cur_list
+                state["notified"] = notified
+                state["seeded_at"] = detected_at
+                log(f"seeded already-open dates (no notify): {cur_list}")
+                save_state(state, heartbeat_doc(cur_list, lats, status, {"seeded": True}))
+                last_persist = time.time()
+            else:
+                for d in list(notified):
+                    if d not in cur:
+                        log(f"date closed, re-arming: {d}")
+                        notified.pop(d, None)
+                new = sorted(d for d in cur if d not in notified)
+                state["open_dates"] = cur_list
+                if new:
+                    log(f"NEW open dates: {new}")
+                    st = send_webhook(slot_payload(new, detected_at), "slot_open/EXTERNAL_OPEN")
+                    if st == 200:
+                        for d in new:
+                            notified[d] = detected_at
+                    else:
+                        log("webhook failed; will retry these dates on the next successful poll")
+                state["notified"] = notified
+                if new or (time.time() - last_persist >= 180):
+                    save_state(state, heartbeat_doc(cur_list, lats, status))
+                    last_persist = time.time()
+        except Exception as e:
+            fails += 1
+            code = getattr(e, "code", None)
+            ra = getattr(e, "retry_after", None)
+            last_status = code or last_status
+            if code in (403, 429):
+                wait = 60 if fails == 1 else min(300, 60 * fails)
+                try:
+                    if ra:
+                        wait = max(wait, int(float(ra)))
+                except Exception:
+                    pass
+            else:
+                wait = min(300, 8 * (2 ** min(fails, 5)))
+            log(f"poll error #{fails} {type(e).__name__} {e} -> next in {int(wait)}s")
+            # Keep last good heartbeat timestamp; record the error so health can see activity.
+            if time.time() - last_persist >= 180:
+                hb = heartbeat_doc(last_open, last_lats, last_status or 0,
+                                   {"last_error": f"{type(e).__name__}: HTTP {code}" if code else type(e).__name__,
+                                    "last_error_at": ts()})
+                # last_poll_ok_at stays from previous good poll if we pass last status != 200
+                # Restore last good ok timestamp from existing heartbeat if present.
+                try:
+                    prev = json.load(open(HEARTBEAT_PATH))
+                    hb["last_poll_ok_at"] = prev.get("last_poll_ok_at")
+                    hb["last_poll_ok_at_aedt"] = prev.get("last_poll_ok_at_aedt")
+                except Exception:
+                    pass
+                hb["last_http_status"] = code or hb.get("last_http_status")
+                save_state(state, hb)
+                last_persist = time.time()
+
+        if once:
+            break
+        leftover = deadline - time.time()
+        if leftover <= 0:
+            break
+        time.sleep(max(0.2, min(wait - (time.time() - t0), leftover)))
+
+    # Final persist so the next run / health check sees a fresh heartbeat.
+    if last_status == 200 and state.get("initialized"):
+        save_state(state, heartbeat_doc(last_open, last_lats, last_status, {"shutdown": True}))
+        log("final state persisted")
+    log("exit")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("interrupted")
+        sys.exit(130)

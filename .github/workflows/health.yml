@@ -1,0 +1,135 @@
+name: health
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check poller heartbeat
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, time, urllib.error, urllib.request
+          from datetime import datetime, timezone, timedelta
+
+          MEL = timezone(timedelta(hours=11))
+          def ts():
+              return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+          def ts_mel():
+              return datetime.now(timezone.utc).astimezone(MEL).isoformat(timespec="seconds")
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          hdr = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "nm-calendar-health",
+          }
+
+          def api(url, accept=None):
+              h = dict(hdr)
+              if accept:
+                  h["Accept"] = accept
+              req = urllib.request.Request(url, headers=h)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return r.read(), r.status
+
+          stale = False
+          reason = ""
+          hb = None
+          try:
+              raw, st = api(
+                  f"https://api.github.com/repos/{repo}/contents/heartbeat.json?ref=watch-state",
+                  accept="application/vnd.github.raw",
+              )
+              hb = json.loads(raw)
+              ok_at = hb.get("last_poll_ok_at") or hb.get("updated_at")
+              age = None
+              if ok_at:
+                  t = datetime.fromisoformat(ok_at.replace("Z", "+00:00"))
+                  age = (datetime.now(timezone.utc) - t).total_seconds()
+              print(f"{ts_mel()} AEDT heartbeat status={st} last_poll_ok_at={ok_at} age_s={age} open={hb.get('open_dates')}")
+              if age is None or age > 15 * 60:
+                  stale = True
+                  reason = f"heartbeat last_poll_ok_at age_s={age}"
+          except Exception as e:
+              print(f"{ts_mel()} AEDT heartbeat fetch failed: {type(e).__name__}")
+              stale = True
+              reason = "heartbeat.json missing or unreadable on watch-state"
+
+          # If a poll job is in_progress and recently updated, this is a handoff
+          # or a failed state-push, not a dead poller — don't alert.
+          try:
+              raw, _ = api(f"https://api.github.com/repos/{repo}/actions/runs?per_page=10")
+              data = json.loads(raw)
+              for run in data.get("workflow_runs") or []:
+                  if run.get("name") != "poll":
+                      continue
+                  if run.get("status") != "in_progress":
+                      continue
+                  upd = run.get("updated_at") or run.get("run_started_at")
+                  t = datetime.fromisoformat(upd.replace("Z", "+00:00"))
+                  age = (datetime.now(timezone.utc) - t).total_seconds()
+                  print(f"{ts_mel()} AEDT poll run {run.get('id')} in_progress updated_age_s={int(age)}")
+                  if age <= 20 * 60:
+                      stale = False
+                      reason = ""
+                  break
+              else:
+                  print(f"{ts_mel()} AEDT no in_progress poll run")
+          except Exception as e:
+              print(f"{ts_mel()} AEDT actions runs check failed: {type(e).__name__}")
+
+          if not stale:
+              print(f"{ts_mel()} AEDT health ok")
+              raise SystemExit(0)
+
+          print(f"{ts_mel()} AEDT EXTERNAL_POLLER_STALE: {reason}")
+          url = os.environ.get("WEBHOOK_URL", "").strip()
+          secret = os.environ.get("WEBHOOK_SECRET", "")
+          if not url or not secret:
+              print("webhook secrets missing; cannot notify")
+              raise SystemExit(1)
+          payload = {
+              "event": "nintendo_museum_health",
+              "status": "EXTERNAL_POLLER_STALE",
+              "test": False,
+              "held_by_external": True,
+              "source": "github_actions_external_health",
+              "dates": [],
+              "detail": f"external poller heartbeat is stale (>15 min): {reason}. Do not hold. Check the poll workflow.",
+              "sent_at": ts(),
+              "cart": {
+                  "status": "EXTERNAL_POLLER_STALE",
+                  "detail": reason,
+                  "path": "external",
+                  "held_by_external": True,
+              },
+          }
+          body = json.dumps(payload).encode()
+          req = urllib.request.Request(
+              url, data=body, method="POST",
+              headers={"Content-Type": "application/json", "Authorization": "Bearer " + secret},
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  print(f"{ts_mel()} AEDT stale webhook http={r.status}")
+          except urllib.error.HTTPError as e:
+              print(f"{ts_mel()} AEDT stale webhook http={e.code}")
+              raise SystemExit(1)
+          PY

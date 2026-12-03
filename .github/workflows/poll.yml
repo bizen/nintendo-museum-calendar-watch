@@ -1,0 +1,77 @@
+name: poll
+
+on:
+  schedule:
+    # Hourly. A 5h45m job + concurrency queue means a successor is usually
+    # already pending when the current job exits, so the handoff is seconds.
+    - cron: "10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_webhook:
+        description: "Send a TEST health webhook (dates=[], test=true). Does not mean a slot is open. Routine must ignore."
+        type: boolean
+        default: false
+      once:
+        description: "Poll the calendar once (or just send the test webhook) and exit. For latency / connectivity checks."
+        type: boolean
+        default: false
+
+# Only one poller runs at a time. A newer run waits (does not cancel the
+# current one). GitHub drops older pending runs in the same group, so the
+# hourly cron keeps a fresh successor queued.
+concurrency:
+  group: nintendo-museum-calendar-poller
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Checkout poller
+        uses: actions/checkout@v4
+        with:
+          path: app
+          persist-credentials: true
+          fetch-depth: 0
+
+      - name: Prepare watch-state worktree
+        run: |
+          set -euo pipefail
+          git config --global user.name "museum-calendar-poller"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cd app
+          if git ls-remote --exit-code --heads origin watch-state >/dev/null 2>&1; then
+            git fetch origin watch-state
+            git worktree add /tmp/watch-state origin/watch-state
+            cd /tmp/watch-state
+            git checkout -B watch-state
+          else
+            mkdir -p /tmp/watch-state
+            cd /tmp/watch-state
+            git init
+            git checkout -b watch-state
+            git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+            echo "# rolling poller state (dates + heartbeat only, no secrets)" > README.md
+            git add README.md
+            git commit -m "init watch-state"
+            git -c "http.extraheader=AUTHORIZATION: bearer ${GITHUB_TOKEN}" push -u origin watch-state
+          fi
+          cp /github/workspace/app/persist_state.sh /tmp/watch-state/persist_state.sh
+          chmod +x /tmp/watch-state/persist_state.sh
+
+      - name: Poll calendar
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          STATE_DIR: /tmp/watch-state
+          STATE_GIT_DIR: /tmp/watch-state
+          PERSIST_SCRIPT: /tmp/watch-state/persist_state.sh
+          INTERVAL: "6"
+          RUN_SECONDS: "20700"
+          TEST_WEBHOOK: ${{ inputs.test_webhook }}
+          ONCE: ${{ inputs.once }}
+        run: python3 /github/workspace/app/poller.py

@@ -47,22 +47,10 @@ jobs:
           git config --global user.name "museum-calendar-poller"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           cd app
-          if git ls-remote --exit-code --heads origin watch-state >/dev/null 2>&1; then
-            git fetch origin watch-state
-            git worktree add /tmp/watch-state origin/watch-state
-            cd /tmp/watch-state
-            git checkout -B watch-state
-          else
-            mkdir -p /tmp/watch-state
-            cd /tmp/watch-state
-            git init
-            git checkout -b watch-state
-            git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-            echo "# rolling poller state (dates + heartbeat only, no secrets)" > README.md
-            git add README.md
-            git commit -m "init watch-state"
-            git -c "http.extraheader=AUTHORIZATION: bearer ${GITHUB_TOKEN}" push -u origin watch-state
-          fi
+          # Inherit credentials from actions/checkout (this worktree), not a fresh git init.
+          git fetch origin watch-state
+          git worktree add /tmp/watch-state origin/watch-state
+          git -C /tmp/watch-state checkout -B watch-state
           cp /github/workspace/app/persist_state.sh /tmp/watch-state/persist_state.sh
           chmod +x /tmp/watch-state/persist_state.sh
 

@@ -10,10 +10,11 @@ redact() {
     -e 's#x-access-token:[^@[:space:]]*@#x-access-token:[redacted]@#g' \
     -e 's#gho_[A-Za-z0-9_]+#[redacted]#g' \
     -e 's#github_pat_[A-Za-z0-9_]+#[redacted]#g' \
-    -e 's#Bearer [A-Za-z0-9._~+/=-]+#Bearer [redacted]#g'
+    -e 's#Bearer [A-Za-z0-9._~+/=-]+#Bearer [redacted]#g' \
+    -e 's#AUTHORIZATION: basic [A-Za-z0-9+/=]+#AUTHORIZATION: basic [redacted]#g'
 }
 
-if [ ! -d .git ]; then
+if [ ! -d .git ] && [ ! -f .git ]; then
   echo "persist_state: no git dir in $DIR"
   exit 1
 fi
@@ -41,17 +42,15 @@ else
   }
 fi
 
-# Prefer a token-free remote URL; authenticate with an extra header when GITHUB_TOKEN is set.
-if [ -n "${GITHUB_REPOSITORY:-}" ]; then
-  git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git" 2>/dev/null || \
-    git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-fi
-
-push_cmd=(git)
+# GitHub Actions tokens auth as basic x-access-token, not bearer. Prefer the
+# extraheader already installed by actions/checkout on this worktree; add one
+# only if GITHUB_TOKEN is present (written to a temp git config, not printed).
+cfg=(git)
 if [ -n "${GITHUB_TOKEN:-}" ]; then
-  push_cmd=(git -c "http.extraheader=AUTHORIZATION: bearer ${GITHUB_TOKEN}")
+  b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | openssl base64 -A)"
+  cfg=(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${b64}")
 fi
-if ! "${push_cmd[@]}" push --force origin HEAD:watch-state >/tmp/persist-out 2>/tmp/persist-err; then
+if ! "${cfg[@]}" push --force origin HEAD:watch-state >/tmp/persist-out 2>/tmp/persist-err; then
   redact < /tmp/persist-err >&2
   exit 1
 fi

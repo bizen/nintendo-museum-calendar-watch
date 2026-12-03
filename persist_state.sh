@@ -42,15 +42,16 @@ else
   }
 fi
 
-# GitHub Actions tokens auth as basic x-access-token, not bearer. Prefer the
-# extraheader already installed by actions/checkout on this worktree; add one
-# only if GITHUB_TOKEN is present (written to a temp git config, not printed).
-cfg=(git)
+# actions/checkout already sets http.https://github.com/.extraheader.
+# Adding a second Authorization header is rejected (HTTP 400). Unset then
+# set a single basic x-access-token header when GITHUB_TOKEN is present.
 if [ -n "${GITHUB_TOKEN:-}" ]; then
+  git config --local --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true
+  git config --unset-all http.https://github.com/.extraheader >/dev/null 2>&1 || true
   b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | openssl base64 -A)"
-  cfg=(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${b64}")
+  git config --local "http.https://github.com/.extraheader" "AUTHORIZATION: basic ${b64}"
 fi
-if ! "${cfg[@]}" push --force origin HEAD:watch-state >/tmp/persist-out 2>/tmp/persist-err; then
+if ! git push --force origin HEAD:watch-state >/tmp/persist-out 2>/tmp/persist-err; then
   redact < /tmp/persist-err >&2
   exit 1
 fi

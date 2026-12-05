@@ -1,0 +1,20 @@
+{
+  "interval_s": 6.0,
+  "last_http_status": 200,
+  "last_latency_ms": {
+    "2026-12": 626,
+    "2027-01": 570
+  },
+  "last_poll_ok_at": "2026-12-05T13:23:25.403Z",
+  "last_poll_ok_at_aedt": "2026-12-06T00:23:25+11:00",
+  "open_dates": [],
+  "run_id": "47495055793",
+  "shutdown": true,
+  "source": "github_actions_external_poller",
+  "updated_at": "2026-12-05T13:23:25.403Z",
+  "updated_at_aedt": "2026-12-06T00:23:25+11:00",
+  "window": [
+    "2026-12-20",
+    "2027-01-10"
+  ]
+}

@@ -32,8 +32,8 @@ HDR = {
     "Accept": "application/json",
     "Referer": "https://museum-tickets.nintendo.com/calendar",
 }
-WIN_START = os.environ.get("WIN_START", "2026-12-20")
-WIN_END = os.environ.get("WIN_END", "2027-01-10")
+WIN_START = os.environ.get("WIN_START", "2026-12-22")
+WIN_END = os.environ.get("WIN_END", "2026-12-29")
 MONTHS = ((2026, 12), (2027, 1))
 INTERVAL = float(os.environ.get("INTERVAL", "6"))
 RUN_SECONDS = float(os.environ.get("RUN_SECONDS", str(5 * 3600 + 45 * 60)))

@@ -8,7 +8,7 @@ It does **not** log in, buy tickets, store accounts, or hold a cart. It only GET
 
 - `GET https://museum-tickets.nintendo.com/api/calendar?target_year=&target_month=` for **December 2026** and **January 2027**
 - Header: `X-Requested-With: XMLHttpRequest`
-- Window: `2026-12-20` .. `2027-01-10`
+- Window: `2026-12-22` .. `2026-12-29`
 - Open = `apply_type == 3` and `sale_status == 1` and `open_status == 1` and not `is_temporary_closure`
 
 ## How the 24/7 loop works

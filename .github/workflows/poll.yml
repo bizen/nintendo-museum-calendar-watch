@@ -25,6 +25,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   poll:
@@ -53,6 +54,18 @@ jobs:
           git -C /tmp/watch-state checkout -B watch-state
           cp "$GITHUB_WORKSPACE/app/persist_state.sh" /tmp/watch-state/persist_state.sh
           chmod +x /tmp/watch-state/persist_state.sh
+
+      - name: Queue successor run (cron is unreliable)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # GitHub skipped hourly cron runs for ~14h (2026-12-09). Keep one pending successor in the concurrency queue
+          # so the poller hands off the moment this job ends (5h45m).
+          n=$(gh api "repos/$REPO/actions/workflows/poll.yml/runs?per_page=20" --jq '[.workflow_runs[] | select(.status=="queued" or .status=="pending" or .status=="waiting")] | length' || echo 0)
+          echo "pending successors: $n"
+          if [ "$n" = "0" ]; then gh workflow run poll.yml --repo "$REPO" --ref "${GITHUB_REF_NAME}" || echo "dispatch failed (non-fatal)"; fi
+        continue-on-error: true
 
       - name: Poll calendar
         env:

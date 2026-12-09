@@ -35,8 +35,8 @@ HDR = {
 }
 WIN_START = os.environ.get("WIN_START", "2026-12-22")
 WIN_END = os.environ.get("WIN_END", "2026-12-29")
-MONTHS = ((2026, 12), (2027, 1))
-INTERVAL = float(os.environ.get("INTERVAL", "6"))
+MONTHS = ((2026, 12),)   # 2026-12-10: window 12/22-12/29 is all December; the Jan request was wasted rate budget
+INTERVAL = float(os.environ.get("INTERVAL", "2.5"))
 RUN_SECONDS = float(os.environ.get("RUN_SECONDS", str(5 * 3600 + 45 * 60)))
 STATE_DIR = os.environ.get("STATE_DIR", ".")
 STATE_PATH = os.path.join(STATE_DIR, "state.json")
@@ -457,12 +457,26 @@ def main():
         t0 = time.time()
         try:
             cur_list, lats, status, cals = open_dates(with_cals=True)
+            cur = set(cur_list)
+            # 2026-12-10 speed: the box-wake webhook for NEW dates goes out FIRST, in parallel with the Pushover tick
+            # (was: after the slot lookups + Pushover POST). Result is applied to `notified` below.
+            early = {}
+            early_new = sorted(d for d in cur if d not in notified) if state.get("initialized") else []
+            wh_thread = None
+            if early_new:
+                early["dates"] = early_new
+                early["detected_at"] = ts()
+                def _wh():
+                    early["status"] = send_webhook(slot_payload(early_new, early["detected_at"]), "slot_open/EXTERNAL_OPEN")
+                wh_thread = threading.Thread(target=_wh, daemon=True)
+                wh_thread.start()
             po_dirty = False
             try:
                 po_dirty = po_tick(state, cur_list, cals)
             except Exception as e:
                 log(f"PUSHOVER tick error (ignored) {type(e).__name__}: {_mask(e)}")
-            cur = set(cur_list)
+            if wh_thread is not None:
+                wh_thread.join(50)
             fails = 0
             wait = INTERVAL
             last_lats, last_status, last_open = lats, status, cur_list
@@ -488,7 +502,11 @@ def main():
                 state["open_dates"] = cur_list
                 if new:
                     log(f"NEW open dates: {new}")
-                    st = send_webhook(slot_payload(new, detected_at), "slot_open/EXTERNAL_OPEN")
+                    if early.get("dates") == new:
+                        st = early.get("status")          # already sent in parallel above
+                        detected_at = early.get("detected_at", detected_at)
+                    else:
+                        st = send_webhook(slot_payload(new, detected_at), "slot_open/EXTERNAL_OPEN")
                     if st == 200:
                         for d in new:
                             notified[d] = detected_at

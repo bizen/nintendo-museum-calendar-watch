@@ -78,7 +78,7 @@ jobs:
           STATE_DIR: /tmp/watch-state
           STATE_GIT_DIR: /tmp/watch-state
           PERSIST_SCRIPT: /tmp/watch-state/persist_state.sh
-          INTERVAL: "6"
+          INTERVAL: "2.5"
           RUN_SECONDS: "20700"
           TEST_WEBHOOK: ${{ inputs.test_webhook }}
           ONCE: ${{ inputs.once }}
